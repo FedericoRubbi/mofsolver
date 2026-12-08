@@ -1,0 +1,21 @@
+# Interatomic potential (uMOF-MH): restrained relaxation, stability, refinement against the pattern. Kept apart because mace-torch needs an
+# older torch; the package itself is imported here too (pip install -e . --no-deps).
+name: mofsolver-mace
+channels: [conda-forge]
+dependencies:
+  - python=3.11
+  - pip
+  - pip:
+      - --extra-index-url https://download.pytorch.org/whl/cu124
+      - torch==2.5.1+cu124
+      - mace-torch==0.3.16
+      - e3nn==0.4.4
+      - ase==3.29.0
+      - numpy==2.4.6
+      - scipy==1.17.1
+      - pymatgen==2026.9.24
+      - spglib==2.7.0
+      - matscipy==1.2.0
+      - networkx==3.6.1
+      - lmdb==2.3.0
+      - pynauty==2.8.8.1

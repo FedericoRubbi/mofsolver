@@ -1,0 +1,48 @@
+# hMOF-100 (<= 100 atoms), built by mofsolver.baselines.xrdsol.prepare
+root_path: ${oc.env:MOFSOLVER_DATA}/baselines/xrdsol/hmof
+
+max_atoms: 100
+eval_model_name: fairmof
+train_max_epochs: 100
+early_stopping_patience: 100000
+
+# CSPNet with edge_style='fc' needs ~12.8 GB of fp32 activations for a single 400-atom
+# structure, so batches are packed by an atom budget rather than a fixed count. The
+# budget is on sum(num_atoms**cost_power): use cost_power 2 for 'fc', 1 for 'knn'.
+max_atoms_sq: 120000
+cost_power: 2
+
+datamodule:
+  _target_: xrdsol.pl_data.fairmof.FairMOFDataModule
+  max_atoms_sq: ${data.max_atoms_sq}
+  cost_power: ${data.cost_power}
+
+  datasets:
+    train:
+      _target_: xrdsol.pl_data.fairmof.FairMOFDataset
+      name: hMOF-100 train
+      path: ${data.root_path}/train.lmdb
+      max_atoms: ${data.max_atoms}
+
+    val:
+      - _target_: xrdsol.pl_data.fairmof.FairMOFDataset
+        name: hMOF-100 val
+        path: ${data.root_path}/val.lmdb
+        max_atoms: ${data.max_atoms}
+
+    test:
+      - _target_: xrdsol.pl_data.fairmof.FairMOFDataset
+        name: hMOF-100 test
+        path: ${data.root_path}/test.lmdb
+        max_atoms: ${data.max_atoms}
+
+  num_workers:
+    train: 4
+    val: 2
+    test: 2
+
+  # Upper bounds only -- max_atoms_sq cuts most batches short before this is reached.
+  batch_size:
+    train: 64
+    val: 64
+    test: 64

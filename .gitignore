@@ -1,0 +1,27 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+build/
+dist/
+.pytest_cache/
+.ipynb_checkpoints/
+.vscode/
+wandb/
+*.log
+# data, weights and run outputs never enter the repository
+/data/
+/runs/
+/cache/
+/weights/
+*.lmdb
+*.lmdb-lock
+*.pt
+*.ckpt
+*.npz
+*.npy
+*.pkl
+*.pkl.gz
+*.model
+*.cif
+third_party/*/src/

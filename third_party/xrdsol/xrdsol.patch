@@ -1,0 +1,1342 @@
+diff --git a/conf/logging/default.yaml b/conf/logging/default.yaml
+index d945167..a16e926 100644
+--- a/conf/logging/default.yaml
++++ b/conf/logging/default.yaml
+@@ -1,5 +1,11 @@
+ # log frequency
+-val_check_interval: 5
++# Maps to Lightning's check_val_every_n_epoch. This MUST stay 1 while
++# optim.use_lr_scheduler is on: ReduceLROnPlateau is conditioned on `val_loss` and
++# Lightning steps it at the end of every epoch, so any value > 1 makes the run die at the
++# end of epoch 0 with "ReduceLROnPlateau conditioned on metric val_loss which is not
++# available". The stock value here was 5. run.py now rejects the combination up front
++# rather than after an epoch of GPU time.
++val_check_interval: 1
+ progress_bar_refresh_rate: 1
+ 
+ wandb:
+diff --git a/conf/model/decoder/cspnet.yaml b/conf/model/decoder/cspnet.yaml
+index ae5c660..c9b1fe8 100644
+--- a/conf/model/decoder/cspnet.yaml
++++ b/conf/model/decoder/cspnet.yaml
+@@ -10,4 +10,7 @@ edge_style: fc
+ max_neighbors: ${model.max_neighbors}
+ cutoff: ${model.radius}
+ ln: true
+-ip: true
+\ No newline at end of file
++ip: true
++# The published conditioning pathway: Linear(4500, 1) concatenated after the last layer.
++# See conf/model/decoder/cspnet_cond.yaml for why this cannot influence the geometry.
++xrd_mode: scalar
+\ No newline at end of file
+diff --git a/conf/model/decoder/cspnet_cond.yaml b/conf/model/decoder/cspnet_cond.yaml
+new file mode 100644
+index 0000000..a1d2679
+--- /dev/null
++++ b/conf/model/decoder/cspnet_cond.yaml
+@@ -0,0 +1,33 @@
++# Corrected-conditioning variant. Identical to cspnet.yaml except that the PXRD is
++# encoded to a latent vector and injected into the node features *before* the
++# message-passing layers, the way DiffCSP routes its latent.
++#
++# The published pathway (xrd_mode: scalar) compresses all 4500 bins to one number and
++# concatenates it after the last layer, where a single bias-free linear map turns it into
++# one vector added identically to every atom -- a rigid translation, which no
++# translation-invariant metric can see. See FAIRMOF.md section 2a and
++# scripts/check_xrd_conditioning.py.
++#
++# Train the published model as the control and this as the treatment; the gap between
++# them is what PXRD conditioning is actually worth on FairMOF:
++#   python xrdsol/run.py data=fairmof_400 expname=fairmof_faithful
++#   python xrdsol/run.py data=fairmof_400 expname=fairmof_cond model/decoder=cspnet_cond
++_target_: xrdsol.pl_modules.cspnet.CSPNet
++hidden_dim: 512
++latent_dim: 0
++max_atoms: 100
++num_layers: 6
++act_fn: silu
++dis_emb: sin
++num_freqs: 128
++edge_style: fc
++max_neighbors: ${model.max_neighbors}
++cutoff: ${model.radius}
++ln: true
++ip: true
++
++# 'cnn' strided-conv stack over the 4500 bins, flattened without global pooling so that
++# absolute peak position in 2theta survives; 'mlp' is the assumption-free alternative;
++# 'scalar' reproduces the published pathway.
++xrd_mode: cnn
++xrd_latent_dim: 256
+diff --git a/conf/model/decoder/cspnet_knn.yaml b/conf/model/decoder/cspnet_knn.yaml
+new file mode 100644
+index 0000000..1844dfa
+--- /dev/null
++++ b/conf/model/decoder/cspnet_knn.yaml
+@@ -0,0 +1,25 @@
++# Identical to cspnet.yaml except for the graph construction.
++#
++# The published setting is edge_style='fc'. On mp_20 (<=20 atoms in a small cell) a
++# fully-connected graph and a 7 A radius graph are nearly the same object, so 'fc' is
++# both cheap and physically reasonable there. On a 400-atom MOF with a ~30-40 A cell it
++# is neither: it wires every atom to every other atom across the whole cell, giving
++# 160k edges and ~12.8 GB of fp32 activations for one structure.
++#
++# 'knn' caps each atom at max_neighbors within cutoff, a 10x reduction (~16k edges,
++# ~1.3 GB). Use with data.cost_power=1, since the edge count is then linear in N:
++#   python xrdsol/run.py data=fairmof_400 model/decoder=cspnet_knn data.cost_power=1 \
++#       data.max_atoms_sq=4000
++_target_: xrdsol.pl_modules.cspnet.CSPNet
++hidden_dim: 512
++latent_dim: 0
++max_atoms: 100
++num_layers: 6
++act_fn: silu
++dis_emb: sin
++num_freqs: 128
++edge_style: knn
++max_neighbors: ${model.max_neighbors}
++cutoff: ${model.radius}
++ln: true
++ip: true
+diff --git a/conf/model/diffusion.yaml b/conf/model/diffusion.yaml
+index 3422776..edd853a 100644
+--- a/conf/model/diffusion.yaml
++++ b/conf/model/diffusion.yaml
+@@ -3,6 +3,10 @@ time_dim: 256
+ latent_dim: 0
+ cost_coord: 1.
+ cost_lattice: 1.
++# Weight of the re-simulated-XRD term. It is non-differentiable (see
++# CSPDiffusion.forward) and costs seconds per structure per step, so it is disabled;
++# set > 0 to reproduce the published loss verbatim.
++cost_xrd: 0.
+ max_neighbors: 20  # maximum number of neighbors for OTF graph bulding in decoder
+ radius: 7.  # maximum search radius for OTF graph building in decoder
+ timesteps: 1000
+diff --git a/conf/train/default.yaml b/conf/train/default.yaml
+index 023b45e..efcbae5 100644
+--- a/conf/train/default.yaml
++++ b/conf/train/default.yaml
+@@ -1,17 +1,25 @@
+ # reproducibility
+-deterministic: True
++# "warn" rather than True: torch_scatter's scatter kernels have no deterministic
++# implementation, so True turns every message-passing step into a hard error.
++deterministic: warn
+ random_seed: 42
+ 
+ # training
+ 
+ pl_trainer:
+   fast_dev_run: False # Enable this for debug purposes
+-  gpus: -1
+-  accelerator: ddp
++  # Lightning 2.x renamed gpus -> devices and made accelerator the device type; the
++  # distribution strategy moved to `strategy`.
++  devices: -1
++  accelerator: gpu
+   precision: 32
+   # max_steps: 10000
+   max_epochs: ${data.train_max_epochs}
+   accumulate_grad_batches: 1
++  num_nodes: 1
++  # AtomBudgetBatchSampler shards itself and Lightning never auto-wraps a batch_sampler,
++  # so this must stay false whenever data.max_atoms_sq is set.
++  use_distributed_sampler: false
+   num_sanity_val_steps: 2
+   gradient_clip_val: 0.5
+   gradient_clip_algorithm: value
+@@ -25,6 +33,15 @@ early_stopping:
+   verbose: False
+ 
+ model_checkpoints:
+-  save_top_k: 1
+-  verbose: False
+-  save_last: False
++  # save_last gives trainer.test(ckpt_path="last") something to load.
++  save_top_k: 2
++  # True: a resumed fairmof_faithful run once went silent on checkpointing -- last.ckpt's
++  # mtime stopped advancing across 3+ completed epochs after a ckpt_path= resume, with no
++  # error anywhere in the log. Root cause wasn't pinned down (a known class of Lightning
++  # issue around ModelCheckpoint's resumed step-tracking state), so verbose logging is
++  # left on permanently to make a recurrence visible in the log instead of silent.
++  verbose: True
++  save_last: True
++  # Explicit rather than relying on the every_n_epochs=None default, in case that default
++  # is what interacts badly with a restored _last_global_step_saved after resume.
++  every_n_epochs: 1
+diff --git a/scripts/eval_utils.py b/scripts/eval_utils.py
+index f0246da..cb3f114 100644
+--- a/scripts/eval_utils.py
++++ b/scripts/eval_utils.py
+@@ -102,16 +102,18 @@ def load_model(model_path, load_data=False, testing=True):
+         )
+         ckpts = list(model_path.glob('*.ckpt'))
+         if len(ckpts) > 0:
+-            ckpt = None
+-            for ck in ckpts:
+-                if 'last' in ck.parts[-1]:
+-                    ckpt = str(ck)
+-            if ckpt is None:
+-                ckpt_epochs = np.array(
+-                    [int(ckpt.parts[-1].split('-')[0].split('=')[1]) for ckpt in ckpts if 'last' not in ckpt.parts[-1]])
+-                ckpt = str(ckpts[ckpt_epochs.argsort()[-1]])
++            # mtime, not filename, is the only reliable "most recent" signal: PL 2.6's
++            # ModelCheckpoint only rewrites last.ckpt when a top-k checkpoint was also
++            # saved that epoch, so during a val_loss plateau it goes stale while the
++            # ranking-independent "periodic-*" checkpoint (xrdsol/run.py build_callbacks)
++            # keeps advancing -- see FAIRMOF.md bug 5. Filename parsing also isn't safe
++            # here since "periodic-epoch=N.ckpt" doesn't fit the "X-epoch=N" pattern the
++            # old code assumed.
++            ckpt = str(max(ckpts, key=lambda p: p.stat().st_mtime))
+         hparams = os.path.join(model_path, "hparams.yaml")
+-        model = model.load_from_checkpoint(ckpt, hparams_file=hparams, strict=False)
++        # Lightning 2.x refuses load_from_checkpoint on an instance; it is a classmethod.
++        # The instance above is only built to resolve the target class from the config.
++        model = type(model).load_from_checkpoint(ckpt, hparams_file=hparams, strict=False)
+         try:
+             model.lattice_scaler = torch.load(model_path / 'lattice_scaler.pt')
+             model.scaler = torch.load(model_path / 'prop_scaler.pt')
+diff --git a/scripts/evaluate_fairmof.py b/scripts/evaluate_fairmof.py
+new file mode 100644
+index 0000000..afb54af
+--- /dev/null
++++ b/scripts/evaluate_fairmof.py
+@@ -0,0 +1,176 @@
++"""Sample structure solutions for a FairMOF split and write them to disk.
++
++XRDSol's stock ``scripts/evaluate.py`` hardcodes an output directory it never creates,
++iterates whole dataloader batches with no way to subset or shard, and looks the step size
++up in ``recommand_step_lr``, which has no FairMOF entry. This does the same job with the
++knobs a MOF-scale run needs:
++
++  * ``--num-structures`` to evaluate a subset -- 1000 diffusion steps run *two* decoder
++    passes each, so a full 2937-structure test split x K samples is expensive.
++  * ``--shard i --num-shards n`` to split the work over both GPUs. Sampling is
++    embarrassingly parallel and the shards concatenate.
++  * incremental writes, so a run that dies partway keeps what it produced and ``--resume``
++    picks up from there.
++
++Note what "solving" means here: ``CSPDiffusion.sample`` pins the lattice to the ground
++truth at every step (``l_t = l_T``) and takes the ground-truth atom types as input, so
++only fractional coordinates are predicted. Match rates from this script are therefore
++coordinate-recovery rates given the true cell and composition, and are *not* comparable
++to a method that also generates the lattice unless that method is given the cell too.
++
++Usage:
++    python scripts/evaluate_fairmof.py --model-path <hydra_run_dir> \
++        --num-structures 100 --num-evals 20 --out solutions.pt
++"""
++import argparse
++import os
++import sys
++import time
++from pathlib import Path
++
++import numpy as np
++import torch
++
++# Run from the repo root (the README's convention); also allow running from scripts/.
++sys.path.append('.')
++sys.path.append(str(Path(__file__).resolve().parent))
++sys.path.append(str(Path(__file__).resolve().parent.parent))
++
++from torch_geometric.data import Batch  # noqa: E402
++
++from eval_utils import load_model  # noqa: E402
++
++
++def build_dataset(cfg, split):
++    import hydra
++    key = {"train": "train", "val": "val", "test": "test"}[split]
++    node = cfg.data.datamodule.datasets[key]
++    if key != "train":
++        node = node[0]
++    return hydra.utils.instantiate(node)
++
++
++def main(args):
++    model_path = Path(args.model_path)
++    model, _, cfg = load_model(model_path, load_data=False)
++    model.eval()
++    device = "cuda" if torch.cuda.is_available() else "cpu"
++    model.to(device)
++
++    if args.timesteps:
++        # sample() walks beta_scheduler.timesteps down to 0 and indexes both schedulers by
++        # t, so truncating the start is enough -- the tables themselves stay as trained.
++        model.beta_scheduler.timesteps = args.timesteps
++        print(f"overriding sampling timesteps -> {args.timesteps}")
++
++    dataset = build_dataset(cfg, args.split)
++    n_total = len(dataset)
++    order = np.arange(n_total)
++    if args.num_structures and args.num_structures < n_total:
++        # Deterministic subset, so shards and reruns agree on which structures these are.
++        rng = np.random.default_rng(args.subset_seed)
++        order = np.sort(rng.choice(n_total, size=args.num_structures, replace=False))
++    order = order[args.shard::args.num_shards]
++    print(f"{args.split}: {len(order)} structures "
++          f"(shard {args.shard}/{args.num_shards} of {len(dataset)} total), "
++          f"{args.num_evals} samples each, step_lr={args.step_lr}")
++
++    out_path = Path(args.out)
++    out_path.parent.mkdir(parents=True, exist_ok=True)
++    results = {}
++    if args.resume and out_path.exists():
++        results = torch.load(out_path, weights_only=False)
++        print(f"resuming: {len(results)} structures already done")
++
++    t_start = time.time()
++    done = 0
++    for pos, idx in enumerate(order):
++        data = dataset[int(idx)]
++        key = data.mof_id
++        if key in results:
++            continue
++
++        n = int(data.num_atoms)
++        samples = []
++        if args.random_baseline:
++            # The floor: true lattice and composition, coordinates drawn uniformly.
++            # Anything the diffusion contributes has to show up above this line.
++            for _ in range(args.num_evals):
++                samples.append(torch.rand(n, 3).numpy().astype(np.float32))
++        else:
++            # The K samples of one structure are independent draws that share the same
++            # conditioning, so they can go through sample() as one batch of K graphs
++            # instead of K sequential reverse processes: x_T and every Langevin noise
++            # term are drawn per node, and all message passing is per graph. That turns
++            # K x 1000 sequential decoder pairs into ceil(K/R) x 1000, which is the
++            # difference between a feasible and an infeasible test-set sweep.
++            # R is capped by the same sum(n^2) budget that limits training batches.
++            replicas = args.replica_batch or max(1, args.replica_budget // max(n * n, 1))
++            replicas = int(min(max(replicas, 1), args.num_evals))
++            remaining = args.num_evals
++            while remaining > 0:
++                r = min(replicas, remaining)
++                batch = Batch.from_data_list([data] * r).to(device)
++                outputs, _ = model.sample(batch, step_lr=args.step_lr)
++                coords = outputs["frac_coords"].detach().cpu()
++                # Rows are stacked graph-by-graph, so split them back per replica.
++                for j in range(r):
++                    samples.append(
++                        coords[j * n:(j + 1) * n].numpy().astype(np.float32))
++                remaining -= r
++
++        results[key] = {
++            "src_index": int(data.src_index),
++            "num_atoms": int(data.num_atoms),
++            "atom_types": data.atom_types.numpy().astype(np.int16),
++            "lengths": data.lengths.numpy().reshape(3).astype(np.float32),
++            "angles": data.angles.numpy().reshape(3).astype(np.float32),
++            "gt_frac_coords": data.frac_coords.numpy().astype(np.float32),
++            "pred_frac_coords": np.stack(samples),  # [num_evals, N, 3]
++        }
++        done += 1
++
++        if done % args.save_every == 0 or pos == len(order) - 1:
++            tmp = out_path.with_suffix(out_path.suffix + ".tmp")
++            torch.save(results, tmp)
++            os.replace(tmp, out_path)
++            elapsed = time.time() - t_start
++            rate = elapsed / max(done, 1)
++            left = (len(order) - pos - 1) * rate
++            print(f"  {pos+1}/{len(order)}  {rate:.1f}s/structure  "
++                  f"eta {left/3600:.1f} h", flush=True)
++
++    tmp = out_path.with_suffix(out_path.suffix + ".tmp")
++    torch.save(results, tmp)
++    os.replace(tmp, out_path)
++    print(f"wrote {out_path}  ({len(results)} structures)")
++
++
++if __name__ == "__main__":
++    ap = argparse.ArgumentParser()
++    ap.add_argument("--model-path", required=True,
++                    help="Hydra run directory holding the .ckpt and hparams.yaml")
++    ap.add_argument("--split", default="test", choices=["train", "val", "test"])
++    ap.add_argument("--out", required=True)
++    ap.add_argument("--num-evals", type=int, default=20,
++                    help="independent samples per structure (top-k is taken over these)")
++    ap.add_argument("--num-structures", type=int, default=None,
++                    help="evaluate a deterministic random subset of this size")
++    ap.add_argument("--subset-seed", type=int, default=42)
++    ap.add_argument("--step-lr", type=float, default=1e-5,
++                    help="Langevin corrector step size; mp_20's tuned value is 1e-5")
++    ap.add_argument("--random-baseline", action="store_true",
++                    help="skip the model and emit uniform random fractional coordinates")
++    ap.add_argument("--timesteps", type=int, default=None,
++                    help="start the reverse process below the trained 1000 steps")
++    ap.add_argument("--replica-batch", type=int, default=None,
++                    help="sample this many replicas of a structure at once "
++                         "(default: derived from --replica-budget)")
++    ap.add_argument("--replica-budget", type=int, default=160000,
++                    help="cap on replicas*num_atoms^2, the same activation-cost budget "
++                         "training uses; 160000 measured at 13.5 GB on a 24 GB card")
++    ap.add_argument("--shard", type=int, default=0)
++    ap.add_argument("--num-shards", type=int, default=1)
++    ap.add_argument("--save-every", type=int, default=5)
++    ap.add_argument("--resume", action="store_true")
++    main(ap.parse_args())
+diff --git a/scripts/prepare_fairmof.py b/scripts/prepare_fairmof.py
+new file mode 100644
+index 0000000..4bb2413
+--- /dev/null
++++ b/scripts/prepare_fairmof.py
+@@ -0,0 +1,324 @@
++"""Convert the FairMOF LMDB into the format XRDSol's dataloader expects.
++
++FairMOF stores each entry as a pickled PyG ``Data`` with Cartesian coordinates and a
++variable-length Bragg stick list ``[K, 2]`` = (2theta, I_rel) spanning ~1-100 degrees.
++XRDSol wants fractional coordinates, lattice parameters, and a PXRD *profile* sampled
++on ``np.arange(0, 90, 0.02)`` (4500 points).
++
++Unlike hMOF-400, XRDSol's instrument function is stated outright in the source
++(``xrdsol/common/data_utils.py::process_one``): pymatgen ``XRDCalculator()`` sticks
++broadened by a Voigt with ``alphagamma = 0.03 / cos(theta)``, then max-normalised.
++FairMOF's stored sticks were verified to be exactly ``XRDCalculator().get_pattern(
++scaled=False)`` output -- rendering them and freshly simulated sticks through
++``get_voigt_xrd`` agrees to RMSE 0.0 -- so the conversion is a pure rendering step and
++reproduces what XRDSol would have computed from the CIF itself.
++
++Rendering all 4500 grid points against every stick costs 0.5-2 s per structure. Because
++the Voigt has a HWHM of ~0.02 deg, evaluating each stick only within ``--window`` degrees
++of its centre is 13x faster for a maximum profile error of 6e-5.
++
++By default the kept set and the train/val/test assignment are read from a JSON file of
++FairMOF source indices, so XRDSol and XtalNet are trained and evaluated on exactly the
++same structures.
++
++Usage:
++    python scripts/prepare_fairmof.py --src <fairmof.lmdb> --out-dir <dir> \
++        --splits-json <xtalnet400_src_index.json>
++"""
++import argparse
++import gzip
++import json
++import multiprocessing as mp
++import os
++import pickle
++import random
++
++import lmdb
++import numpy as np
++from scipy.special import wofz
++from tqdm import tqdm
++
++# --- XRDSol's grid and instrument function (data_utils.py::process_one) -------
++TWO_THETA_MIN = 0.0
++TWO_THETA_MAX = 90.0
++TWO_THETA_STEP = 0.02
++GRID = np.arange(TWO_THETA_MIN, TWO_THETA_MAX, TWO_THETA_STEP)  # 4500 points
++ALPHAGAMMA = 0.03
++VOIGT_SCALE = 0.61065  # get_voigt_xrd scales alphagamma to match the Voigt HWHM
++
++CRYSTAL_SYSTEMS = ["triclinic", "monoclinic", "orthorhombic", "tetragonal",
++                   "trigonal", "hexagonal", "cubic"]
++
++
++def render_profile(centers, amps, window=4.0, bin_width=1.0):
++    """Broaden a Bragg stick list onto GRID exactly as ``get_voigt_xrd`` would.
++
++    Sticks are bucketed into ``bin_width``-degree bins and each bin is evaluated only on
++    the grid slice within ``window`` degrees of it. ``window=4`` keeps the maximum
++    deviation from the dense computation below 1e-4 on a 0-1 normalised profile.
++    """
++    if len(centers) == 0:
++        return np.zeros_like(GRID)
++
++    # get_voigt_xrd: alphagamma /= cos(theta), with theta = 2theta / 2 in radians.
++    ag = ALPHAGAMMA / np.cos(centers * 2 * np.pi / 360 / 2)
++    gamma = VOIGT_SCALE * ag
++    sigma = (VOIGT_SCALE * ag) / np.sqrt(2 * np.log(2))
++
++    order = np.argsort(centers)
++    centers, amps, gamma, sigma = centers[order], amps[order], gamma[order], sigma[order]
++
++    out = np.zeros_like(GRID)
++    lo = GRID[0]
++    n_bins = int(np.ceil((GRID[-1] - lo) / bin_width)) + 1
++    # Sticks below the grid still leak in through the tails, so bins start negative.
++    first_bin = -int(np.ceil(window / bin_width)) - 1
++    bin_of = np.floor((centers - lo) / bin_width).astype(int)
++    edges = np.searchsorted(bin_of, np.arange(first_bin, n_bins + 2))
++
++    for k in range(len(edges) - 1):
++        s, e = edges[k], edges[k + 1]
++        if s == e:
++            continue
++        bin_start = lo + (first_bin + k) * bin_width
++        i0 = max(0, int(np.floor((bin_start - window - lo) / TWO_THETA_STEP)))
++        i1 = min(len(GRID),
++                 int(np.ceil((bin_start + bin_width + window - lo) / TWO_THETA_STEP)) + 1)
++        if i0 >= i1:
++            continue
++        x = GRID[i0:i1, None]
++        c, g, sg, a = centers[None, s:e], gamma[None, s:e], sigma[None, s:e], amps[None, s:e]
++        profile = np.real(wofz(((x - c) + 1j * g) / (sg * np.sqrt(2))))
++        profile /= sg * np.sqrt(2 * np.pi)
++        out[i0:i1] += (profile * a).sum(axis=1)
++
++    return out
++
++
++def lattice_params(matrix):
++    a = np.linalg.norm(matrix, axis=1)
++    cos = [
++        np.dot(matrix[1], matrix[2]) / (a[1] * a[2]),
++        np.dot(matrix[0], matrix[2]) / (a[0] * a[2]),
++        np.dot(matrix[0], matrix[1]) / (a[0] * a[1]),
++    ]
++    ang = np.degrees(np.arccos(np.clip(cos, -1.0, 1.0)))
++    return a, ang
++
++
++def convert_one(args):
++    """Convert a single FairMOF record. Returns (record_dict, None) or (None, reason)."""
++    raw, idx, cfg = args
++    from pymatgen.core import Lattice, Structure
++
++    try:
++        data = pickle.loads(raw)
++        x = np.asarray(data.x, dtype=np.float64)             # [N, 4] = Z + Cartesian
++        matrix = np.asarray(data.lattice, dtype=np.float64)  # [3, 3]
++        xrd = np.asarray(data.xrd, dtype=np.float64)         # [K, 2] = 2theta, I_rel
++    except Exception as exc:
++        return None, f"unpickle:{type(exc).__name__}"
++
++    natoms = x.shape[0]
++    if natoms > cfg["max_atoms"]:
++        return None, "too_many_atoms"
++    if natoms == 0:
++        return None, "empty_structure"
++
++    atom_types = np.rint(x[:, 0]).astype(np.int64)
++    # cspnet embeds with nn.Embedding(max_atoms, ...) indexed by Z - 1.
++    if atom_types.min() < 1 or atom_types.max() > cfg["max_atomic_num"]:
++        return None, "atomic_number_out_of_range"
++
++    # Cartesian -> fractional. Niggli reduction matches the XtalNet port, so both
++    # baselines see the same lattice basis; it leaves the crystal, and hence the stick
++    # list in 2theta, unchanged.
++    try:
++        struct = Structure(Lattice(matrix), atom_types.tolist(), x[:, 1:],
++                           coords_are_cartesian=True, to_unit_cell=True)
++        if cfg["niggli"]:
++            struct = struct.get_reduced_structure("niggli")
++    except Exception as exc:
++        return None, f"structure:{type(exc).__name__}"
++
++    if len(struct) != natoms:
++        return None, "atom_count_changed"
++
++    red_matrix = np.asarray(struct.lattice.matrix, dtype=np.float64)
++    lengths, angles = lattice_params(red_matrix)
++    if not np.all(np.isfinite(lengths)) or not np.all(np.isfinite(angles)):
++        return None, "degenerate_lattice"
++
++    frac = np.mod(np.asarray(struct.frac_coords, dtype=np.float64), 1.0)
++    types = np.array([site.specie.Z for site in struct], dtype=np.int64)
++
++    keep = (xrd[:, 0] >= TWO_THETA_MIN - cfg["window"]) & \
++           (xrd[:, 0] <= TWO_THETA_MAX + cfg["window"])
++    in_window = int(((xrd[:, 0] >= TWO_THETA_MIN) & (xrd[:, 0] <= TWO_THETA_MAX)).sum())
++    if in_window == 0:
++        return None, "no_reflections_in_window"
++
++    y = render_profile(xrd[keep, 0], xrd[keep, 1], window=cfg["window"])
++    if not np.all(np.isfinite(y)) or y.max() <= 0:
++        return None, "degenerate_profile"
++    y = y / y.max()  # get_voigt_xrd returns a max-normalised profile
++
++    sg = int(np.argmax(np.asarray(data.space_group_number))) \
++        if hasattr(data, "space_group_number") else 0
++    cs_idx = int(np.argmax(np.asarray(data.crystal_system))) \
++        if hasattr(data, "crystal_system") else 0
++
++    record = {
++        "mof_id": f"FairMOF-{idx}",
++        "src_index": idx,
++        "num_atoms": int(len(types)),
++        "atom_types": types.astype(np.int16),
++        "frac_coords": frac.astype(np.float32),
++        "lengths": lengths.astype(np.float32),
++        "angles": angles.astype(np.float32),
++        "lattice_matrix": red_matrix.astype(np.float32),
++        "xrd": y.astype(np.float32),
++        "crystal_system": CRYSTAL_SYSTEMS[cs_idx] if 0 <= cs_idx < 7 else "triclinic",
++        "space_group": sg,
++        "n_sticks_in_window": in_window,
++    }
++    return record, None
++
++
++def iter_source(src_path, wanted=None, limit=None):
++    env = lmdb.open(src_path, subdir=os.path.isdir(src_path), readonly=True,
++                    lock=False, readahead=False, meminit=False, max_readers=256)
++    with env.begin() as txn:
++        total = pickle.loads(txn.get(b"__len__"))
++        if limit:
++            total = min(total, limit)
++        for i in range(total):
++            if wanted is not None and i not in wanted:
++                continue
++            raw = txn.get(f"data:{i}".encode("ascii"))
++            if raw is not None:
++                yield raw, i
++    env.close()
++
++
++def source_len(src_path, limit=None):
++    env = lmdb.open(src_path, subdir=os.path.isdir(src_path), readonly=True, lock=False)
++    with env.begin() as txn:
++        n = pickle.loads(txn.get(b"__len__"))
++    env.close()
++    return min(n, limit) if limit else n
++
++
++def write_split(records, out_path, map_size):
++    """Write records as a single-file, gzip+pickle LMDB with 4-byte big-endian keys."""
++    if os.path.exists(out_path):
++        os.remove(out_path)
++    env = lmdb.open(out_path, subdir=False, map_size=map_size, readonly=False,
++                    meminit=False, map_async=True)
++    with env.begin(write=True) as txn:
++        for i, rec in enumerate(records):
++            txn.put(i.to_bytes(4, "big"), gzip.compress(pickle.dumps(rec), compresslevel=1))
++        txn.put(b"__len__", pickle.dumps(len(records)))
++    env.sync()
++    env.close()
++
++
++def main():
++    ap = argparse.ArgumentParser()
++    ap.add_argument("--src", default="data/source.lmdb")
++    ap.add_argument("--out-dir", default="data/xrdsol")
++    ap.add_argument("--splits-json", default=None,
++                    help="JSON {split: [src_index, ...]}. Reuses another baseline's exact "
++                         "kept set and split assignment so results are directly paired.")
++    ap.add_argument("--max-atoms", type=int, default=400)
++    ap.add_argument("--max-atomic-num", type=int, default=100,
++                    help="cspnet's MAX_ATOMIC_NUM; species above this are dropped")
++    ap.add_argument("--window", type=float, default=4.0,
++                    help="degrees around each stick to evaluate the Voigt over")
++    ap.add_argument("--no-niggli", action="store_true")
++    ap.add_argument("--workers", type=int, default=max(1, mp.cpu_count() - 2))
++    ap.add_argument("--seed", type=int, default=42)
++    ap.add_argument("--limit", type=int, default=None, help="debug: only read N records")
++    ap.add_argument("--val-frac", type=float, default=0.1)
++    ap.add_argument("--test-frac", type=float, default=0.1)
++    args = ap.parse_args()
++
++    cfg = {
++        "max_atoms": args.max_atoms,
++        "max_atomic_num": args.max_atomic_num,
++        "window": args.window,
++        "niggli": not args.no_niggli,
++    }
++    os.makedirs(args.out_dir, exist_ok=True)
++
++    split_of = None
++    wanted = None
++    if args.splits_json:
++        with open(args.splits_json) as f:
++            spec = json.load(f)
++        split_of = {i: name for name, idxs in spec.items() for i in idxs}
++        wanted = set(split_of)
++        print(f"pairing with {args.splits_json}: "
++              + ", ".join(f"{k} {len(v)}" for k, v in spec.items()))
++
++    total = source_len(args.src, args.limit) if wanted is None else len(wanted)
++    print(f"source: {args.src} ({total} records to convert)")
++    print(f"grid: {GRID[0]}-{GRID[-1]} deg step {TWO_THETA_STEP} ({len(GRID)} points)")
++    print(f"broadening: Voigt alphagamma={ALPHAGAMMA}/cos(theta), window={args.window} deg")
++
++    tasks = ((raw, i, cfg) for raw, i in iter_source(args.src, wanted, args.limit))
++    kept, reasons = [], {}
++    with mp.Pool(args.workers) as pool:
++        for rec, why in tqdm(pool.imap(convert_one, tasks, chunksize=8),
++                             total=total, desc="convert"):
++            if rec is None:
++                reasons[why] = reasons.get(why, 0) + 1
++            else:
++                kept.append(rec)
++
++    print(f"\nkept {len(kept)}/{total} ({len(kept)/max(total,1):.1%})")
++    for why, n in sorted(reasons.items(), key=lambda kv: -kv[1]):
++        print(f"  dropped {n:6d}  {why}")
++    if not kept:
++        raise SystemExit("nothing to write")
++
++    if split_of is not None:
++        splits = {name: [] for name in ("train", "val", "test")}
++        for j, rec in enumerate(kept):
++            splits[split_of[rec["src_index"]]].append(j)
++    else:
++        rng = random.Random(args.seed)
++        order = list(range(len(kept)))
++        rng.shuffle(order)
++        n_val = int(len(order) * args.val_frac)
++        n_test = int(len(order) * args.test_frac)
++        splits = {
++            "val": order[:n_val],
++            "test": order[n_val:n_val + n_test],
++            "train": order[n_val + n_test:],
++        }
++
++    map_size = max(4 << 30, int(len(kept) * 60_000))
++    for name, idxs in splits.items():
++        out_path = os.path.join(args.out_dir, f"{name}.lmdb")
++        write_split([kept[i] for i in idxs], out_path, map_size)
++        print(f"wrote {out_path}  n={len(idxs)}")
++
++    natoms = np.array([r["num_atoms"] for r in kept])
++    stats = {
++        "config": vars(args),
++        "kept": len(kept),
++        "dropped": reasons,
++        "splits": {k: len(v) for k, v in splits.items()},
++        "natoms": {"min": int(natoms.min()), "median": float(np.median(natoms)),
++                   "mean": float(natoms.mean()), "max": int(natoms.max())},
++        "src_index": {k: [kept[i]["src_index"] for i in v] for k, v in splits.items()},
++    }
++    with open(os.path.join(args.out_dir, "prepare_stats.pkl"), "wb") as f:
++        pickle.dump(stats, f)
++    print(f"natoms: min {natoms.min()} median {np.median(natoms):.0f} "
++          f"mean {natoms.mean():.1f} max {natoms.max()}")
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/xrdsol/common/__init__.py b/xrdsol/common/__init__.py
+index e69de29..d01b5bf 100644
+--- a/xrdsol/common/__init__.py
++++ b/xrdsol/common/__init__.py
+@@ -0,0 +1,30 @@
++"""Compatibility shims applied on any ``xrdsol.common`` import.
++
++PyTorch 2.6 flipped ``torch.load``'s ``weights_only`` default to True. Lightning
++checkpoints written by this repo carry their Hydra hyperparameters as omegaconf objects
++and their loop state contains numpy scalars, so loading one fails unless those types are
++allowlisted.
++"""
++import torch
++
++try:
++    import collections
++    import pathlib
++    import typing
++
++    import numpy as np
++    from omegaconf import DictConfig, ListConfig
++    from omegaconf.base import ContainerMetadata, Metadata, Node
++    from omegaconf.nodes import AnyNode
++
++    torch.serialization.add_safe_globals([
++        DictConfig, ListConfig, ContainerMetadata, Metadata, Node, AnyNode,
++        typing.Any, dict, list, tuple, int, float, str, bool, type(None),
++        np.core.multiarray.scalar, np.dtype, np.ndarray,
++        np.dtypes.Float64DType, np.dtypes.Float32DType,
++        np.dtypes.Int64DType, np.dtypes.Int32DType,
++        collections.defaultdict, collections.OrderedDict,
++        set, frozenset, pathlib.PosixPath,
++    ])
++except (ImportError, AttributeError):  # older torch has no add_safe_globals
++    pass
+diff --git a/xrdsol/pl_data/fairmof.py b/xrdsol/pl_data/fairmof.py
+new file mode 100644
+index 0000000..5fc9e46
+--- /dev/null
++++ b/xrdsol/pl_data/fairmof.py
+@@ -0,0 +1,293 @@
++"""LMDB-backed FairMOF dataset and datamodule for XRDSol.
++
++XRDSol's stock ``CrystDataset`` reads a CSV of CIFs, runs CrystalNN and a pymatgen XRD
++simulation on every row, and caches the whole dataset as one ``.pt`` blob in RAM. That
++does not scale to FairMOF: the profiles alone are 4500 floats per structure, and
++CrystalNN on a few-hundred-atom MOF is slow for a graph the model never uses -- ``CSPNet``
++rebuilds its own edges in ``gen_edges``.
++
++Instead ``scripts/prepare_fairmof.py`` precomputes everything into an LMDB and this
++dataset reads it lazily, so memory stays flat and workers share the page cache.
++
++The stock datamodule also fits a ``StandardScaler`` on a target property. FairMOF has no
++such property, and ``CSPDiffusion`` never reads ``batch.y``, so the scalers here are
++identity placeholders kept only because ``run.py`` saves them.
++"""
++import gzip
++import os
++import pickle
++from pathlib import Path
++from typing import Optional, Sequence
++
++import hydra
++import lmdb
++import numpy as np
++import omegaconf
++import pytorch_lightning as pl
++import torch
++from omegaconf import DictConfig, ValueNode
++from torch.utils.data import Dataset
++from torch_geometric.data import Data
++from torch_geometric.loader import DataLoader
++
++from xrdsol.common.utils import PROJECT_ROOT
++from xrdsol.pl_data.datamodule import worker_init_fn
++
++
++class _IdentityScaler:
++    """Stands in for ``StandardScalerTorch`` where XRDSol expects a property scaler."""
++
++    def __init__(self):
++        self.means = torch.zeros(1)
++        self.stds = torch.ones(1)
++
++    def transform(self, X):
++        return torch.as_tensor(X, dtype=torch.float).reshape(-1)
++
++    def inverse_transform(self, X):
++        return torch.as_tensor(X, dtype=torch.float).reshape(-1)
++
++    def match_device(self, tensor):
++        pass
++
++    def copy(self):
++        return _IdentityScaler()
++
++
++class FairMOFDataset(Dataset):
++    """Reads one split written by ``scripts/prepare_fairmof.py``."""
++
++    def __init__(self, name: ValueNode, path: ValueNode, max_atoms: ValueNode = None,
++                 **kwargs):
++        super().__init__()
++        self.name = name
++        self.path = str(path)
++        self.max_atoms = max_atoms
++        # An lmdb handle must never be shared across processes. DataLoader workers are
++        # created by fork on Linux, which copies the object's memory *without* pickling
++        # it, so __getstate__ alone does not protect us -- a handle left open here would
++        # be inherited by every worker and segfault on first read. _open() therefore
++        # records the pid that created the handle and reopens whenever it changes.
++        self._env = None
++        self._env_pid = None
++
++        with self._open().begin() as txn:
++            stored = txn.get(b"__len__")
++            self._len = pickle.loads(stored) if stored is not None else \
++                self._env.stat()["entries"]
++
++        self.num_atoms_list = self._load_num_atoms()
++        self.lattice_scaler = None
++        self.scaler = None
++
++        # Nothing else needs the env until the first __getitem__, and the loader forks
++        # between here and there, so drop it rather than hand every worker a stale copy.
++        self._close()
++
++    def _open(self):
++        if self._env is None or self._env_pid != os.getpid():
++            # Do not close an env inherited from the parent: the underlying file
++            # descriptor is shared, so closing it here would break the parent too.
++            self._env = lmdb.open(self.path, subdir=False, readonly=True, lock=False,
++                                  readahead=False, meminit=False, max_readers=512)
++            self._env_pid = os.getpid()
++        return self._env
++
++    def _close(self):
++        if self._env is not None and self._env_pid == os.getpid():
++            self._env.close()
++        self._env = None
++        self._env_pid = None
++
++    def _load_num_atoms(self):
++        """Atom counts for the batch sampler, cached beside the LMDB on first use."""
++        cache = Path(self.path).with_suffix(".natoms.npy")
++        if cache.exists():
++            counts = np.load(cache)
++            if len(counts) == self._len:
++                return counts
++        counts = np.array([self._raw(i)["num_atoms"] for i in range(self._len)],
++                          dtype=np.int64)
++        try:
++            np.save(cache, counts)
++        except OSError:
++            pass
++        return counts
++
++    def _raw(self, index):
++        with self._open().begin() as txn:
++            return pickle.loads(gzip.decompress(txn.get(index.to_bytes(4, "big"))))
++
++    def __len__(self) -> int:
++        return self._len
++
++    def __getitem__(self, index):
++        rec = self._raw(index)
++        n = int(rec["num_atoms"])
++        return Data(
++            xrd=torch.from_numpy(np.ascontiguousarray(rec["xrd"])).float(),
++            frac_coords=torch.from_numpy(np.ascontiguousarray(rec["frac_coords"])).float(),
++            atom_types=torch.from_numpy(
++                np.ascontiguousarray(rec["atom_types"])).long(),
++            lengths=torch.from_numpy(np.ascontiguousarray(rec["lengths"])).float().view(1, -1),
++            angles=torch.from_numpy(np.ascontiguousarray(rec["angles"])).float().view(1, -1),
++            num_atoms=n,
++            num_nodes=n,
++            mof_id=rec["mof_id"],
++            src_index=rec["src_index"],
++        )
++
++    def __getstate__(self):
++        # Covers the spawn/forkserver start methods; the pid check in _open() covers fork.
++        state = self.__dict__.copy()
++        state["_env"] = None
++        state["_env_pid"] = None
++        return state
++
++    def __repr__(self) -> str:
++        return f"FairMOFDataset({self.name!r}, n={self._len})"
++
++
++class AtomBudgetBatchSampler(torch.utils.data.Sampler):
++    """Batch sampler that caps a batch's ``sum(num_atoms**2)``.
++
++    ``CSPNet`` with ``edge_style='fc'`` builds a fully-connected graph, so activation
++    memory grows with the squared atom count summed over the batch rather than with the
++    number of structures. FairMOF spans 14 to 400 atoms, an 800x spread in that cost, so
++    a fixed batch size either overflows the card on the large end or wastes it on the
++    small end.
++
++    Batches fill up to ``batch_size`` structures but are cut short when the next structure
++    would breach ``max_atoms_sq``; a single structure always forms a valid batch. Set
++    ``cost_power=1`` for ``edge_style='knn'``, whose edge count grows linearly with the
++    atom count rather than quadratically.
++
++    Under DDP, Lightning only auto-wraps a ``sampler``, never a ``batch_sampler``, so this
++    shards itself: every rank packs the same global batch list (the permutation depends
++    only on ``seed`` and ``epoch``) then takes a strided slice truncated to a common
++    length, since an unequal step count deadlocks the gradient allreduce. Pass
++    ``use_distributed_sampler=False`` to the Trainer when this is active.
++    """
++
++    def __init__(self, num_atoms, batch_size, max_atoms_sq, shuffle=True, seed=0,
++                 rank=0, world_size=1, cost_power=2):
++        self.num_atoms = np.asarray(num_atoms)
++        self.batch_size = batch_size
++        self.max_atoms_sq = max_atoms_sq
++        self.cost_power = cost_power
++        self.shuffle = shuffle
++        self.seed = seed
++        self.rank = rank
++        self.world_size = max(1, world_size)
++        self.epoch = 0
++        self._cache = {}
++
++    def set_epoch(self, epoch):
++        self.epoch = epoch
++
++    def _batches(self, epoch):
++        if epoch in self._cache:
++            return self._cache[epoch]
++        order = np.arange(len(self.num_atoms))
++        if self.shuffle:
++            np.random.default_rng([self.seed, epoch]).shuffle(order)
++        batches, cur, cur_cost = [], [], 0
++        for idx in order:
++            cost = int(self.num_atoms[idx]) ** self.cost_power
++            if cur and (len(cur) >= self.batch_size or cur_cost + cost > self.max_atoms_sq):
++                batches.append(cur)
++                cur, cur_cost = [], 0
++            cur.append(int(idx))
++            cur_cost += cost
++        if cur:
++            batches.append(cur)
++        if self.world_size > 1:
++            per_rank = len(batches) // self.world_size
++            batches = batches[self.rank:per_rank * self.world_size:self.world_size]
++        self._cache = {epoch: batches}
++        return batches
++
++    def __iter__(self):
++        batches = self._batches(self.epoch)
++        self.epoch += 1
++        return iter(batches)
++
++    def __len__(self):
++        return len(self._batches(self.epoch))
++
++
++class FairMOFDataModule(pl.LightningDataModule):
++    def __init__(self, datasets: DictConfig, num_workers: DictConfig,
++                 batch_size: DictConfig, max_atoms_sq=None, cost_power=2,
++                 scaler_path=None):
++        super().__init__()
++        self.datasets = datasets
++        self.num_workers = num_workers
++        self.batch_size = batch_size
++        self.max_atoms_sq = max_atoms_sq
++        self.cost_power = cost_power
++
++        self.train_dataset: Optional[Dataset] = None
++        self.val_datasets: Optional[Sequence[Dataset]] = None
++        self.test_datasets: Optional[Sequence[Dataset]] = None
++
++        # run.py saves these and copies them onto the model; CSPDiffusion never reads them.
++        self.lattice_scaler = _IdentityScaler()
++        self.scaler = _IdentityScaler()
++
++    def setup(self, stage: Optional[str] = None):
++        if stage is None or stage == "fit":
++            self.train_dataset = hydra.utils.instantiate(self.datasets.train)
++            self.val_datasets = [hydra.utils.instantiate(c) for c in self.datasets.val]
++        if stage is None or stage == "test":
++            self.test_datasets = [hydra.utils.instantiate(c) for c in self.datasets.test]
++
++    def _budgeted_loader(self, dataset, batch_size, num_workers, shuffle):
++        if torch.distributed.is_available() and torch.distributed.is_initialized():
++            rank, world_size = (torch.distributed.get_rank(),
++                                torch.distributed.get_world_size())
++        else:
++            rank, world_size = 0, 1
++        sampler = AtomBudgetBatchSampler(
++            dataset.num_atoms_list, batch_size=batch_size,
++            max_atoms_sq=self.max_atoms_sq, shuffle=shuffle,
++            rank=rank, world_size=world_size, cost_power=self.cost_power,
++        )
++        return DataLoader(dataset, batch_sampler=sampler, num_workers=num_workers,
++                          worker_init_fn=worker_init_fn,
++                          persistent_workers=num_workers > 0)
++
++    def _loader(self, dataset, batch_size, num_workers, shuffle):
++        if self.max_atoms_sq:
++            return self._budgeted_loader(dataset, batch_size, num_workers, shuffle)
++        return DataLoader(dataset, batch_size=batch_size, shuffle=shuffle,
++                          num_workers=num_workers, worker_init_fn=worker_init_fn,
++                          persistent_workers=num_workers > 0)
++
++    def train_dataloader(self, shuffle=True) -> DataLoader:
++        return self._loader(self.train_dataset, self.batch_size.train,
++                            self.num_workers.train, shuffle)
++
++    def val_dataloader(self) -> Sequence[DataLoader]:
++        return [self._loader(d, self.batch_size.val, self.num_workers.val, False)
++                for d in self.val_datasets]
++
++    def test_dataloader(self) -> Sequence[DataLoader]:
++        return [self._loader(d, self.batch_size.test, self.num_workers.test, False)
++                for d in self.test_datasets]
++
++    def __repr__(self) -> str:
++        return (f"{self.__class__.__name__}(batch_size={self.batch_size}, "
++                f"max_atoms_sq={self.max_atoms_sq})")
++
++
++@hydra.main(config_path=str(PROJECT_ROOT / "conf"), config_name="default", version_base="1.1")
++def main(cfg: omegaconf.DictConfig):
++    dm = hydra.utils.instantiate(cfg.data.datamodule, _recursive_=False)
++    dm.setup("fit")
++    batch = next(iter(dm.train_dataloader()))
++    print(batch)
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/xrdsol/pl_modules/cspnet.py b/xrdsol/pl_modules/cspnet.py
+index a13e9d9..4e48f4a 100644
+--- a/xrdsol/pl_modules/cspnet.py
++++ b/xrdsol/pl_modules/cspnet.py
+@@ -94,6 +94,45 @@ class CSPLayer(nn.Module):
+         return node_input + node_output
+ 
+ 
++XRD_BINS = 4500  # np.arange(0, 90, 0.02), set in data_utils.process_one
++
++
++class XRDEncoder(nn.Module):
++    """Encodes a PXRD profile into a latent vector for per-atom conditioning.
++
++    ``mode='cnn'`` runs a strided 1-D conv stack and flattens, deliberately *without*
++    global pooling: a diffraction peak's absolute position in 2theta is the signal, so
++    pooling it away would discard exactly what identifies the cell. ``mode='mlp'`` is the
++    assumption-free alternative.
++    """
++
++    def __init__(self, out_dim, mode='cnn', bins=XRD_BINS, act_fn=nn.SiLU()):
++        super().__init__()
++        self.mode = mode
++        if mode == 'mlp':
++            self.net = nn.Sequential(
++                nn.Linear(bins, 512), act_fn,
++                nn.Linear(512, 512), act_fn,
++                nn.Linear(512, out_dim),
++            )
++        elif mode == 'cnn':
++            convs = nn.Sequential(
++                nn.Conv1d(1, 32, kernel_size=15, stride=4, padding=7), act_fn,
++                nn.Conv1d(32, 64, kernel_size=9, stride=4, padding=4), act_fn,
++                nn.Conv1d(64, 64, kernel_size=5, stride=4, padding=2), act_fn,
++            )
++            with torch.no_grad():
++                flat = convs(torch.zeros(1, 1, bins)).numel()
++            self.net = nn.Sequential(convs, nn.Flatten(), nn.Linear(flat, out_dim))
++        else:
++            raise ValueError(f"unknown xrd encoder mode {mode!r}")
++
++    def forward(self, xrd):
++        if self.mode == 'cnn':
++            return self.net(xrd.unsqueeze(1))
++        return self.net(xrd)
++
++
+ class CSPNet(nn.Module):
+ 
+     def __init__(
+@@ -111,17 +150,28 @@ class CSPNet(nn.Module):
+         ln = False,
+         ip = True,
+         smooth = False,
+-        pred_type = False
++        pred_type = False,
++        xrd_mode = 'scalar',
++        xrd_latent_dim = 256,
+     ):
+         super(CSPNet, self).__init__()
+ 
+         self.ip = ip
+         self.smooth = smooth
++        # 'scalar' is the published pathway: Linear(4500, 1) concatenated *after* the
++        # message-passing layers. Because coord_out is one bias-free linear map, the
++        # profile's whole contribution is a single vector added identically to every atom
++        # -- a rigid translation, invisible to any translation-invariant metric. 'cnn' and
++        # 'mlp' instead inject the profile into the node features *before* the layers, the
++        # way DiffCSP routes its latent, so it can modulate individual atoms.
++        self.xrd_mode = xrd_mode
++        conditioned_latent = xrd_latent_dim if xrd_mode != 'scalar' else 0
+         if self.smooth:
+             self.node_embedding = nn.Linear(max_atoms, hidden_dim)
+         else:
+             self.node_embedding = nn.Embedding(max_atoms, hidden_dim)
+-        self.atom_latent_emb = nn.Linear(hidden_dim + latent_dim, hidden_dim)
++        self.atom_latent_emb = nn.Linear(hidden_dim + latent_dim + conditioned_latent,
++                                         hidden_dim)
+         if act_fn == 'silu':
+             self.act_fn = nn.SiLU()
+         if dis_emb == 'sin':
+@@ -133,8 +183,13 @@ class CSPNet(nn.Module):
+                 "csp_layer_%d" % i, CSPLayer(hidden_dim, self.act_fn, self.dis_emb, ln=ln, ip=ip)
+             )            
+         self.num_layers = num_layers
+-        self.coord_out = nn.Linear(hidden_dim+1, 3, bias = False)
+-        self.xrd_embedding = nn.Linear(4500, 1, bias = False)
++        if xrd_mode == 'scalar':
++            self.xrd_embedding = nn.Linear(XRD_BINS, 1, bias = False)
++            self.coord_out = nn.Linear(hidden_dim+1, 3, bias = False)
++        else:
++            self.xrd_encoder = XRDEncoder(xrd_latent_dim, mode=xrd_mode,
++                                          act_fn=self.act_fn)
++            self.coord_out = nn.Linear(hidden_dim, 3, bias = False)
+         self.lattice_out = nn.Linear(hidden_dim, 9, bias = False)
+         self.cutoff = cutoff
+         self.max_neighbors = max_neighbors
+@@ -267,12 +322,20 @@ class CSPNet(nn.Module):
+             node_features = self.node_embedding(atom_types - 1)
+ 
+         t_per_atom = t.repeat_interleave(num_atoms, dim=0)
+-        condition_xrd = condition_xrd.reshape(num_atoms.size(0), 4500)
++        condition_xrd = condition_xrd.reshape(num_atoms.size(0), XRD_BINS)
+ 
+-        condition = self.xrd_embedding(condition_xrd)
+-        condition_per_atom = condition.repeat_interleave(num_atoms, dim=0)
++        if self.xrd_mode == 'scalar':
++            condition = self.xrd_embedding(condition_xrd)
++            condition_per_atom = condition.repeat_interleave(num_atoms, dim=0)
++            node_features = torch.cat([node_features, t_per_atom], dim=1)
++        else:
++            condition = self.xrd_encoder(condition_xrd)
++            condition_per_atom = condition.repeat_interleave(num_atoms, dim=0)
++            # Conditioning enters before the message passing, so it can reach each atom
++            # individually rather than only shifting the crystal as a whole.
++            node_features = torch.cat([node_features, t_per_atom, condition_per_atom],
++                                      dim=1)
+ 
+-        node_features = torch.cat([node_features, t_per_atom], dim=1)
+         node_features = self.atom_latent_emb(node_features)
+ 
+         for i in range(0, self.num_layers):
+@@ -281,11 +344,10 @@ class CSPNet(nn.Module):
+         if self.ln:
+             node_features = self.final_layer_norm(node_features)
+ 
++        if self.xrd_mode == 'scalar':
++            node_features = torch.cat([node_features, condition_per_atom], dim=1)
+ 
+-        node_features_condition = torch.cat([node_features, condition_per_atom], dim=1)
+-        coord_out = self.coord_out(node_features_condition)
+-
+-
++        coord_out = self.coord_out(node_features)
+ 
+         return coord_out
+ 
+diff --git a/xrdsol/pl_modules/diffusion.py b/xrdsol/pl_modules/diffusion.py
+index db8d1ef..e2913c0 100644
+--- a/xrdsol/pl_modules/diffusion.py
++++ b/xrdsol/pl_modules/diffusion.py
+@@ -151,24 +151,29 @@ class CSPDiffusion(BaseModule):
+         pred_x = self.decoder(time_emb, batch.atom_types, input_frac_coords, input_lattice, batch.num_atoms, batch.batch, batch.xrd)
+ 
+         tar_x = d_log_p_wrapped_normal(sigmas_per_atom * rand_x, sigmas_per_atom) / torch.sqrt(sigmas_norm_per_atom)
+-        crystal_list = get_crystals_list(pred_x, batch.atom_types, batch.lengths, batch.angles, batch.num_atoms)
+-        structure_list = []
+-        for s in crystal_list:
+-            strut = get_pymatgen(s)
+-            structure_list.append(strut)
+-        simu_xrd = p_map(process_structure,structure_list )
+ 
++        # The re-simulated-XRD term carries no gradient: get_crystals_list() calls
++        # .detach().cpu().numpy() on pred_x (scripts/eval_utils.py), so simu_xrd is a leaf
++        # built from a Python list and loss_xrd is a constant w.r.t. the parameters. It
++        # also feeds pred_x -- a *score*, not a coordinate -- into Structure() as if it
++        # were fractional coordinates. On FairMOF it costs 0.3-1.4 s of pymatgen
++        # simulation plus 0.5-2 s of Voigt rendering per structure per step, so it is off
++        # by default and kept only as an opt-in diagnostic.
++        if getattr(self.hparams, "cost_xrd", 0.0) > 0:
++            crystal_list = get_crystals_list(pred_x, batch.atom_types, batch.lengths, batch.angles, batch.num_atoms)
++            structure_list = [get_pymatgen(s) for s in crystal_list]
++            simu_xrd = p_map(process_structure, structure_list)
++            simu_xrd = torch.tensor(np.asarray(simu_xrd), dtype=torch.float32,
++                                    device=self.device).reshape(-1)
++            loss_xrd = F.mse_loss(simu_xrd / torch.max(simu_xrd),
++                                  ori_xrd / torch.max(ori_xrd)) * 1000
++        else:
++            loss_xrd = torch.zeros((), device=pred_x.device)
+ 
+-
+-
+-        simu_xrd = torch.tensor(simu_xrd, dtype=torch.float32, device=torch.device('cuda'))
+-        simu_xrd = simu_xrd.view(1, -1)
+-        simu_xrd = simu_xrd.squeeze()
+-        loss_xrd = F.mse_loss(simu_xrd/torch.max(simu_xrd), ori_xrd/torch.max(ori_xrd))*1000
+         loss_coord = F.mse_loss(pred_x, tar_x)
+ 
+-        loss = ( self.hparams.cost_coord * loss_coord +
+-            loss_xrd)
++        loss = (self.hparams.cost_coord * loss_coord +
++                getattr(self.hparams, "cost_xrd", 0.0) * loss_xrd)
+         return {
+             'loss' : loss,
+             'loss_coord' : loss_coord,
+diff --git a/xrdsol/run.py b/xrdsol/run.py
+index 7ec7102..af96076 100644
+--- a/xrdsol/run.py
++++ b/xrdsol/run.py
+@@ -56,6 +56,30 @@ def build_callbacks(cfg: DictConfig) -> List[Callback]:
+                 save_top_k=cfg.train.model_checkpoints.save_top_k,
+                 verbose=cfg.train.model_checkpoints.verbose,
+                 save_last=cfg.train.model_checkpoints.save_last,
++                every_n_epochs=cfg.train.model_checkpoints.get("every_n_epochs", 1),
++                # PL 2.6's ModelCheckpoint only rewrites last.ckpt when a top-k checkpoint
++                # was ALSO just saved this step (on_train_epoch_end: `_save_last_checkpoint`
++                # is gated on `_last_global_step_saved == trainer.global_step`, which
++                # top-k saving is what sets). save_last=True does NOT mean "save every
++                # epoch regardless of ranking" in this version, despite the name -- it
++                # means "keep a convenience copy of whichever checkpoint top-k last saved".
++                # During any val_loss plateau (as happened here for several epochs, twice),
++                # NEITHER a top-k checkpoint NOR last.ckpt gets written at all. The second
++                # callback below is the actual crash-safety net; see FAIRMOF.md bug 5.
++                save_on_exception=True,
++            )
++        )
++        hydra.utils.log.info("Adding callback <ModelCheckpoint> (unconditional, "
++                              "crash-safety copy independent of val_loss ranking)")
++        callbacks.append(
++            ModelCheckpoint(
++                dirpath=Path(HydraConfig.get().run.dir),
++                filename="periodic-{epoch}",
++                monitor=None,  # unranked: PL keeps the most recently written file(s)
++                save_top_k=1,  # ...and this caps it to exactly one, auto-deleting the rest
++                every_n_epochs=1,
++                verbose=cfg.train.model_checkpoints.verbose,
++                save_on_exception=True,
+             )
+         )
+ 
+@@ -77,7 +101,8 @@ def run(cfg: DictConfig) -> None:
+             f"Forcing debugger friendly configuration!"
+         )
+         # Debuggers don't like GPUs nor multiprocessing
+-        cfg.train.pl_trainer.gpus = 0
++        cfg.train.pl_trainer.accelerator = "cpu"
++        cfg.train.pl_trainer.devices = 1
+         cfg.data.datamodule.num_workers.train = 0
+         cfg.data.datamodule.num_workers.val = 0
+         cfg.data.datamodule.num_workers.test = 0
+@@ -138,34 +163,55 @@ def run(cfg: DictConfig) -> None:
+     yaml_conf: str = OmegaConf.to_yaml(cfg=cfg)
+     (hydra_dir / "hparams.yaml").write_text(yaml_conf)
+ 
+-    # Load checkpoint (if exist)
++    # Load checkpoint (if exist).
++    # `last.ckpt` is NOT reliably the most recent: PL 2.6's ModelCheckpoint only rewrites
++    # it when a top-k checkpoint was also saved this epoch (see build_callbacks), so during
++    # a val_loss plateau it goes stale while the unconditional "periodic-*" checkpoint (also
++    # added in build_callbacks) keeps advancing. mtime, not filename, is the only signal
++    # that is reliably correct in both the plateau and non-plateau case.
+     ckpts = list(hydra_dir.glob('*.ckpt'))
+     if len(ckpts) > 0:
+-        ckpt_epochs = np.array([int(ckpt.parts[-1].split('-')[0].split('=')[1]) for ckpt in ckpts])
+-        ckpt = str(ckpts[ckpt_epochs.argsort()[-1]])
+-        hydra.utils.log.info(f"found checkpoint: {ckpt}")
++        ckpt = str(max(ckpts, key=lambda p: p.stat().st_mtime))
++        hydra.utils.log.info(f"resuming from checkpoint: {ckpt}")
+     else:
+         ckpt = None
+-          
++
++    # ReduceLROnPlateau is stepped by Lightning at the end of *every* epoch and is
++    # conditioned on `val_loss` (see BaseModule.configure_optimizers). If validation runs
++    # less often than that, the first epoch ends with no val_loss recorded and Lightning
++    # raises MisconfigurationException -- after a full epoch of GPU time has been spent.
++    # Fail immediately instead.
++    if cfg.optim.use_lr_scheduler and cfg.logging.val_check_interval != 1:
++        sched = str(cfg.optim.lr_scheduler.get("_target_", ""))
++        if "ReduceLROnPlateau" in sched:
++            raise ValueError(
++                f"logging.val_check_interval={cfg.logging.val_check_interval} but "
++                f"{sched} is conditioned on 'val_loss' and steps every epoch. "
++                "Validation must run every epoch: set logging.val_check_interval=1, "
++                "or set optim.use_lr_scheduler=False."
++            )
++
+     hydra.utils.log.info("Instantiating the Trainer")
++    # Lightning 2.x dropped `progress_bar_refresh_rate` (now a TQDMProgressBar argument)
++    # and moved `resume_from_checkpoint` onto fit().
+     trainer = pl.Trainer(
+         default_root_dir=hydra_dir,
+         logger=wandb_logger,
+         callbacks=callbacks,
+         deterministic=cfg.train.deterministic,
+         check_val_every_n_epoch=cfg.logging.val_check_interval,
+-        progress_bar_refresh_rate=cfg.logging.progress_bar_refresh_rate,
+-        resume_from_checkpoint=ckpt,
+         **cfg.train.pl_trainer,
+     )
+ 
+     log_hyperparameters(trainer=trainer, model=model, cfg=cfg)
+ 
+     hydra.utils.log.info("Starting training!")
+-    trainer.fit(model=model, datamodule=datamodule)
++    trainer.fit(model=model, datamodule=datamodule, ckpt_path=ckpt)
+ 
+     hydra.utils.log.info("Starting testing!")
+-    trainer.test(datamodule=datamodule)
++    # save_last=True gives a "last" checkpoint to test from; the default ckpt_path="best"
++    # would raise whenever no monitored checkpoint was tracked.
++    trainer.test(datamodule=datamodule, ckpt_path="last")
+ 
+     # Logger closing to release resources/avoid multi-run conflicts
+     if wandb_logger is not None:

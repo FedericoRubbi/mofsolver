@@ -1,0 +1,9 @@
+# __init__.py
+"""Connectivity criteria: coarse bond graphs and exact matches.
+
+    atomic_match        Exact match at atom level: the atomic graph of a generated connectivity (block interiors as ...
+    block_match         Exact match of a generated connectivity with the reference at block level (labelled ...
+    certificates        Certificates of the coarse bond graphs of the candidates of one method and stage, and their ...
+    coarse_bond_graph   Coarse bond graph of the connectivity criterion
+    connectivity_match  Connectivity match: labelled isomorphism of two coarse bond graphs
+"""

@@ -1,0 +1,29 @@
+{
+ "bond_ratio": {
+  "metal-metal": [
+   0.552,
+   1.326
+  ],
+  "metal-nonmetal": [
+   0.643,
+   1.418
+  ],
+  "organic": [
+   0.444,
+   1.72
+  ],
+  "other": [
+   0.454,
+   1.345
+  ]
+ },
+ "min_metal_angle": 37.3,
+ "min_ligand_angle": 25.2,
+ "min_nonbonded_ratio": 1.054,
+ "density": [
+  0.22,
+  6.106
+ ],
+ "realised_min": 0.95,
+ "source": "quantiles over 3,000 structures of the Fair-MOF training split (thesis, Appendix A): 0.1 / 99.9 % for bond ratios, 0.2 % for angles and clash ratio, 0.1 / 99.9 % widened by 0.5 / 1.5 for the density"
+}

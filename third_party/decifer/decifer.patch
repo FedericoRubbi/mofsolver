@@ -1,0 +1,129 @@
+diff --git a/bin/evaluate.py b/bin/evaluate.py
+index d75e11b..9eeaeb6 100644
+--- a/bin/evaluate.py
++++ b/bin/evaluate.py
+@@ -463,8 +463,12 @@ def process_dataset(
+             )
+             cond_vec = xrd_input['iq'].to(model.device)
+             try:
++                # mof-benchmark patch (DECISIONS #38): the released call generated ONE sequence (batch-1 prompt) and then
++                # indexed num_repetitions of them (IndexError for --num-reps > 1); the prompt and its pattern condition
++                # are repeated so that generate_batched_reps draws num_repetitions independent samples
+                 cif_token_gen = model.generate_batched_reps(
+-                    prompt, max_new_tokens, cond_vec, [[0]], temperature, top_k
++                    prompt.repeat(num_repetitions, 1), max_new_tokens, cond_vec.repeat(num_repetitions, 1),
++                    [[0]] * num_repetitions, temperature, top_k
+                 ).cpu().numpy()
+             except:
+                 print(f"Error in generating CIF for {cif_name_sample}")
+diff --git a/bin/train.py b/bin/train.py
+index 25467b9..60a0dbd 100644
+--- a/bin/train.py
++++ b/bin/train.py
+@@ -374,7 +374,9 @@ if __name__ == "__main__":
+ 
+             # Fetch conditioning and augment to cont signals
+             if C.condition:
+-                cond_list.extend(discrete_to_continuous_xrd(batch['xrd.q'], batch['xrd.iq'], **augmentation_kwargs)['iq'])
++                # mof-benchmark patch (DECISIONS #38): the augmentation (a micro-batch x peaks x 1,000 tensor) runs on the GPU
++                # (it kept training CPU-bound, the GPU mostly idle); result back on the CPU for the released packing below
++                cond_list.extend(discrete_to_continuous_xrd(batch['xrd.q'].to(C.device), batch['xrd.iq'].to(C.device), **augmentation_kwargs)['iq'].cpu())
+ 
+         # Now pack sequences into batches without loops
+         # Concatenate all sequences into one long tensor
+diff --git a/decifer/decifer_model.py b/decifer/decifer_model.py
+index f3dcb3d..199b0d4 100644
+--- a/decifer/decifer_model.py
++++ b/decifer/decifer_model.py
+@@ -412,8 +412,11 @@ class Decifer(nn.Module):
+         # Forward pass through transformer blocks
+         self.attn_scores = []
+         for i, block in enumerate(self.transformer.h):
+-            x, att = block(x, attention_bias=attention_bias, return_attn=True)
+-            self.attn_scores.append(att.detach().cpu().mean(dim=1))
++            # mof-benchmark patch (DECISIONS #38): the released loop asked every block for its attention map
++            # (return_attn=True, stored in self.attn_scores, read nowhere), which forces the explicit (B, nh, T, T)
++            # attention and a GPU->CPU copy per layer; without it the same masked attention runs in
++            # scaled_dot_product_attention. Outputs unchanged; attn_scores stays empty.
++            x = block(x, attention_bias=attention_bias)
+ 
+         x = self.transformer.ln_f(x)
+ 
+diff --git a/decifer/utility.py b/decifer/utility.py
+index 4fa8e35..e8a695f 100644
+--- a/decifer/utility.py
++++ b/decifer/utility.py
+@@ -123,50 +123,54 @@ def discrete_to_continuous_xrd(
+         - Peak intensities are normalized, and negative values are clipped to zero.
+     """
+     # Generate q_cont based on qmin, qmax, and qstep
+-    q_cont = torch.arange(qmin, qmax, qstep)  # Shape: (num_q_points,)
++    dev = batch_q.device  # mof-benchmark patch (DECISIONS #38): every tensor on the input's device
++    q_cont = torch.arange(qmin, qmax, qstep, device=dev)  # Shape: (num_q_points,)
+     batch_size = batch_q.shape[0]
+     num_q_points = q_cont.shape[0]
+ 
+     # Sample random FWHM, eta, noise, and intensity scale values for each sample
+-    fwhm = torch.empty(batch_size, 1, 1).uniform_(*fwhm_range)  # Shape: (batch_size, 1, 1)
+-    eta = torch.empty(batch_size, 1, 1).uniform_(*eta_range)    # Shape: (batch_size, 1, 1)
++    fwhm = torch.empty(batch_size, 1, 1, device=dev).uniform_(*fwhm_range)  # Shape: (batch_size, 1, 1)
++    eta = torch.empty(batch_size, 1, 1, device=dev).uniform_(*eta_range)    # Shape: (batch_size, 1, 1)
+ 
+     # Apply intensity scaling to peak intensities
+     if intensity_scale_range is not None:
+-        intensity_scale = torch.empty(batch_size, 1).uniform_(*intensity_scale_range)  # Shape: (batch_size, 1)
++        intensity_scale = torch.empty(batch_size, 1, device=dev).uniform_(*intensity_scale_range)  # Shape: (batch_size, 1)
+         batch_iq = batch_iq * intensity_scale
+ 
+     # Convert FWHM to standard deviations
+-    sigma_gauss = fwhm / (2 * torch.sqrt(2 * torch.log(torch.tensor(2.0))))
++    sigma_gauss = fwhm / (2 * torch.sqrt(2 * torch.log(torch.tensor(2.0, device=dev))))
+     gamma_lorentz = fwhm / 2
+ 
+-    # Expand dimensions for broadcasting
++    # mof-benchmark patch (DECISIONS #38): the same sum over peaks, taken over chunks of 2,048 peaks (hMOF patterns hold
++    # ~20,000 reflections: the released (batch, 1,000, peaks) tensors do not fit next to the model on the GPU)
+     q_cont_expanded = q_cont.view(1, num_q_points, 1)            # Shape: (1, num_q_points, 1)
+-    batch_q_expanded = batch_q.unsqueeze(1)                      # Shape: (batch_size, 1, max_num_peaks)
+-    delta_q = q_cont_expanded - batch_q_expanded                 # Shape: (batch_size, num_q_points, max_num_peaks)
++    iq_cont = torch.zeros(batch_size, num_q_points, dtype=q_cont.dtype, device=dev)
++    for c0 in range(0, batch_q.shape[1], 2048):
++        batch_q_expanded = batch_q[:, c0:c0 + 2048].unsqueeze(1)    # Shape: (batch_size, 1, chunk)
++        delta_q = q_cont_expanded - batch_q_expanded                 # Shape: (batch_size, num_q_points, chunk)
+ 
+-    # Compute Gaussian and Lorentzian components
+-    gaussian_component = torch.exp(-0.5 * (delta_q / sigma_gauss) ** 2)
+-    lorentzian_component = 1 / (1 + (delta_q / gamma_lorentz) ** 2)
+-    pseudo_voigt = eta * lorentzian_component + (1 - eta) * gaussian_component
++        # Compute Gaussian and Lorentzian components
++        gaussian_component = torch.exp(-0.5 * (delta_q / sigma_gauss) ** 2)
++        lorentzian_component = 1 / (1 + (delta_q / gamma_lorentz) ** 2)
++        pseudo_voigt = eta * lorentzian_component + (1 - eta) * gaussian_component
+ 
+-    # Apply peak intensities and filter out padded values
+-    batch_iq_expanded = batch_iq.unsqueeze(1)                    # Shape: (batch_size, 1, max_num_peaks)
+-    valid_peaks = (batch_q_expanded != 0).float()                # Shape: (batch_size, 1, max_num_peaks)
+-    iq_cont = (pseudo_voigt * batch_iq_expanded * valid_peaks).sum(dim=2)  # Shape: (batch_size, num_q_points)
++        # Apply peak intensities and filter out padded values
++        batch_iq_expanded = batch_iq[:, c0:c0 + 2048].unsqueeze(1)  # Shape: (batch_size, 1, chunk)
++        valid_peaks = (batch_q_expanded != 0).float()                # Shape: (batch_size, 1, chunk)
++        iq_cont += (pseudo_voigt * batch_iq_expanded * valid_peaks).sum(dim=2)  # Shape: (batch_size, num_q_points)
+ 
+     # Normalize
+     iq_cont /= (iq_cont.max(dim=1, keepdim=True)[0] + 1e-16)
+ 
+     # Add random noise
+     if noise_range is not None:
+-        noise_scale = torch.empty(batch_size, 1).uniform_(*noise_range)  # Shape: (batch_size, 1)
+-        noise = torch.randn(batch_size, num_q_points) * noise_scale
++        noise_scale = torch.empty(batch_size, 1, device=dev).uniform_(*noise_range)  # Shape: (batch_size, 1)
++        noise = torch.randn(batch_size, num_q_points, device=dev) * noise_scale
+         iq_cont += noise
+ 
+     # Apply random masking
+     if mask_prob is not None:
+-        mask = (torch.rand(batch_size, num_q_points) > mask_prob).float()
++        mask = (torch.rand(batch_size, num_q_points, device=dev) > mask_prob).float()
+         iq_cont *= mask
+     
+     # Clip to ensure non-negative intensities

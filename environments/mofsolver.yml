@@ -1,0 +1,22 @@
+# Main environment: data, lattice stage, linker encoder, Topology MiDi, placement, evaluation. The versions are those of the thesis runs.
+name: mofsolver
+channels: [conda-forge]
+dependencies:
+  - python=3.12
+  - pip
+  - pip:
+      - --extra-index-url https://download.pytorch.org/whl/cu124
+      - torch==2.6.0+cu124
+      - numpy==2.5.0
+      - scipy==1.18.0
+      - ase==3.29.0
+      - pymatgen==2026.5.4
+      - spglib==2.7.0
+      - rdkit==2026.3.6
+      - openbabel-wheel==3.1.1.22
+      - pynauty==2.8.8.1
+      - networkx==3.6.1
+      - lmdb==1.8.1
+      - mofstructure==0.1.8.6
+      - wandb==0.28.1
+      - pytest

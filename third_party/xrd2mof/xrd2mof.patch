@@ -1,0 +1,72 @@
+diff --git a/assemble/Dual-MOF/Dual_data_split.py b/assemble/Dual-MOF/Dual_data_split.py
+index cce3be9..8cf94cd 100644
+--- a/assemble/Dual-MOF/Dual_data_split.py
++++ b/assemble/Dual-MOF/Dual_data_split.py
+@@ -74,6 +74,8 @@ def split_and_save_pt_file(input_file, bbs_file_path, output_dir):
+          item.metal_valence,
+          item.linker_valence,
+          item.linker_proportion) = get_bbs_info(prefix, bbs_list)
++        # [local patch] Dual_ewald_summation.py reads these names
++        item.query_metal_bb, item.query_linker_bb, item.proportion = item.metal_list, item.linker_list, item.linker_proportion
+ 
+         # Determine which subfolder this item belongs to
+         group_idx = idx // group_size
+diff --git a/create_data/metal_nodes.py b/create_data/metal_nodes.py
+index 26053a2..72e7919 100644
+--- a/create_data/metal_nodes.py
++++ b/create_data/metal_nodes.py
+@@ -22,7 +22,7 @@ def get_element_features(element_symbol, ratio):
+     special_feature = [
+         int(element.is_metal),
+         int(element.is_transition_metal),
+-        int(element.is_rare_earth_metal),
++        int(element.is_rare_earth),
+         int(element.is_metalloid)
+     ]
+     oxidation_states = list(element.oxidation_states)
+diff --git a/pretrained_model/script/process_feature_embedding.py b/pretrained_model/script/process_feature_embedding.py
+index 8f20edc..3b7380c 100644
+--- a/pretrained_model/script/process_feature_embedding.py
++++ b/pretrained_model/script/process_feature_embedding.py
+@@ -14,7 +14,7 @@ def create_PCA_KDtree(file_path):
+      - PCA reducer to 32 dimensions
+      - KDTree for nearest-neighbor queries
+     """
+-    bbs_list = torch.load(file_path, map_location='cpu')
++    bbs_list = file_path if isinstance(file_path, list) else torch.load(file_path, map_location='cpu')  # [local patch] accept a loaded list
+     vectors = np.stack([bb.feature for bb in bbs_list])
+     pca = PCA(n_components=32)
+     lowdim = pca.fit_transform(vectors)
+@@ -59,7 +59,7 @@ def create_data_from_pt(pt_file, smi_csv, bbs_space_path, mapping_linker, tree,
+     # Load data sources
+     test_data = torch.load(pt_file, map_location='cpu')
+     smi_df = pd.read_csv(smi_csv)
+-    all_bbs = torch.load(bbs_space_path, map_location='cpu')
++    all_bbs = bbs_space_path if isinstance(bbs_space_path, list) else torch.load(bbs_space_path, map_location='cpu')  # [local patch]
+     mapping_linker_dict = torch.load(mapping_linker, map_location="cpu")
+ 
+     enriched = []
+@@ -98,6 +98,8 @@ def create_data_from_pt(pt_file, smi_csv, bbs_space_path, mapping_linker, tree,
+         for i, lk in enumerate(linkers):
+             val = linker_vals[i] if i < len(linker_vals) else None
+             lk = mapping_linker_dict.get(lk, lk)
++            if isinstance(lk, str):  # [local patch] a linker absent from the table stays a string; iterating it took its first character
++                lk = [lk]
+             lk = next((str(x).strip() for x in lk if str(x).strip()), "")
+             l_vec = smiles2vec(lk, pca)
+             dists, idxs = tree.query(l_vec, k=10)
+@@ -146,11 +148,12 @@ if __name__ == '__main__':
+     args = parser.parse_args()
+ 
+     # build KDTree + PCA
+-    tree, pca = create_PCA_KDtree(args.bbs_space)
++    bbs = torch.load(args.bbs_space, map_location='cpu')  # [local patch] load the 8 GB space once (twice ran out of memory)
++    tree, pca = create_PCA_KDtree(bbs)
+     print("KDTree and PCA created.")
+ 
+     # process and enrich
+-    result = create_data_from_pt(args.pt_file, args.smi_csv, args.bbs_space, args.map_linker_table, tree, pca)
++    result = create_data_from_pt(args.pt_file, args.smi_csv, bbs, args.map_linker_table, tree, pca)
+     print(f"Processed {len(result)} MOFs.")
+ 
+     torch.save(result, args.output)
